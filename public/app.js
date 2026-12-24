@@ -135,7 +135,13 @@ async function initApp() {
   socket.on('connect', () => socket.emit('get-voice-state'));
   socket.on('connect_error', (err) => { if (err.message.includes('token') || err.message.includes('kimlik')) logout(); });
 
+  const saved = Number(localStorage.getItem('denoise:' + username) ?? 85);
+  audioSettings.denoise = Number.isInteger(saved) && saved >= 0 && saved <= 100 ? saved : 85;
   webrtc = new WebRTCManager(socket);
+  webrtc.onFilterStatus = (status, busy) => {
+    document.getElementById('mic-status').textContent = status;
+    document.getElementById('mic-denoise').disabled = busy;
+  };
   webrtc.onParticipantJoined = (socketId, uname, avatar) => {
     voiceParticipants[socketId] = { username: uname, avatar: avatar || null };
     const savedVol = audioSettings.perUser[uname];
@@ -362,7 +368,8 @@ async function selectChannel(ch) {
     if (voiceChannelId) leaveVoice();
 
     try {
-      await webrtc.joinVoice(ch.id);
+      await webrtc.joinVoice(ch.id, audioSettings.denoise);
+      webrtc.setMicVolume(audioSettings.mic);
       voiceChannelId = ch.id;
       voiceChannelName = ch.name;
       voiceParticipants = {};
@@ -808,7 +815,7 @@ document.getElementById('join-voice-btn').addEventListener('click', async () => 
   btn.textContent = 'Bağlanıyor...';
   try {
     if (voiceChannelId && voiceChannelId !== currentChannel.id) leaveVoice();
-    await webrtc.joinVoice(currentChannel.id);
+    await webrtc.joinVoice(currentChannel.id, audioSettings.denoise);
     webrtc.setMicVolume(audioSettings.mic);
     webrtc.setMasterVolume(audioSettings.master);
     voiceChannelId = currentChannel.id;
@@ -896,6 +903,8 @@ function openVolumePopover(anchorEl, type, socketId, uname, avatar) {
   document.getElementById('vpop-user-row').classList.toggle('hidden', type !== 'user');
 
   if (type === 'self') {
+    document.getElementById('mic-denoise').value = audioSettings.denoise;
+    document.getElementById('denoise-value').textContent = audioSettings.denoise + '%';
     document.getElementById('vpop-mic-slider').value = audioSettings.mic;
     document.getElementById('vpop-mic-value').textContent = `${audioSettings.mic}%`;
     document.getElementById('vpop-master-slider').value = audioSettings.master;
@@ -917,7 +926,7 @@ function positionVolumePopover(pop, anchorEl) {
   let left = rect.left + rect.width / 2 - popRect.width / 2;
   let top = rect.bottom + 8;
   left = Math.max(8, Math.min(left, window.innerWidth - popRect.width - 8));
-  if (top + popRect.height > window.innerHeight - 8) top = rect.top - popRect.height - 8;
+  if (top + popRect.height > window.innerHeight - 8) top = Math.max(8, rect.top - popRect.height - 8);
   pop.style.left = `${left}px`;
   pop.style.top = `${top}px`;
 }
@@ -926,6 +935,14 @@ function closeVolumePopover() {
   document.getElementById('volume-popover').classList.add('hidden');
   volumePopoverTarget = null;
 }
+
+document.getElementById('mic-denoise').addEventListener('input', e => {
+  const level = e.target.valueAsNumber;
+  audioSettings.denoise = level;
+  document.getElementById('denoise-value').textContent = level + '%';
+  webrtc?.setDenoise(level);
+  localStorage.setItem('denoise:' + username, String(level));
+});
 
 document.getElementById('vpop-mic-slider').addEventListener('input', (e) => {
   const val = parseInt(e.target.value, 10);

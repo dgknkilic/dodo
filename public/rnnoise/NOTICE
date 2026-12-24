@@ -1,0 +1,7 @@
+Dodo uses @sapphi-red/web-noise-suppressor 0.4.2 (MIT, LICENSE)
+https://github.com/sapphi-red/web-noise-suppressor
+dist/rnnoise/workletProcessor.js modified to report ready and failed; source map link removed.
+dist/rnnoise.wasm unmodified.
+Includes @shiguredo/rnnoise-wasm 2022.2.0, Shiguredo Inc. (Apache-2.0.txt)
+https://github.com/shiguredo/rnnoise-wasm
+RNNoise (COPYING) https://github.com/xiph/rnnoise

@@ -50,14 +50,100 @@ class WebRTCManager {
   // Web Audio bağlamını hazırla (kullanıcı etkileşimi sonrası çağrılmalı)
   _ensureAudioContext() {
     if (!this.audioCtx) {
-      this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      this.audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
     }
     if (this.audioCtx.state === 'suspended') this.audioCtx.resume();
     return this.audioCtx;
   }
 
+  _dropFilter() {
+    this._filter?.disconnect();
+    this._filter?.port.postMessage('destroy');
+    this._filter = null;
+    this._dryDelay?.disconnect();
+    this._dry?.disconnect();
+    this._wet?.disconnect();
+    this._dryDelay = this._dry = this._wet = null;
+  }
+
+  _mixFilter(level) {
+    const now = this.audioCtx.currentTime;
+    this._wet.gain.setTargetAtTime(level / 100, now, 0.008);
+    this._dry.gain.setTargetAtTime(1 - level / 100, now, 0.008);
+  }
+
+  async setDenoise(level) {
+    const source = this._micSource;
+    if (!source) return;
+    const ctx = this.audioCtx;
+    const track = this.rawMicStream.getAudioTracks()[0];
+    const direct = (message) => {
+      if (source !== this._micSource) return;
+      source.disconnect();
+      this._dropFilter();
+      source.connect(this.micGainNode);
+      if (this._savedConstraints) {
+        track.applyConstraints(this._savedConstraints).catch(console.warn);
+        this._savedConstraints = null;
+      }
+      this.onFilterStatus?.(message, false);
+    };
+    if (!level) return direct('Kapalı');
+    if (this._filter) return this._mixFilter(level);
+    this.onFilterStatus?.('Filtre yükleniyor…', true);
+    let node;
+    try {
+      if (!ctx.audioWorklet || ctx.sampleRate !== 48000) throw Error('AudioWorklet / 48 kHz');
+      if (!this._moduleLoaded) {
+        await ctx.audioWorklet.addModule('/rnnoise/workletProcessor.js');
+        this._moduleLoaded = true;
+      }
+      const response = await fetch('/rnnoise/rnnoise.wasm', { signal: AbortSignal.timeout(8000) });
+      if (!response.ok) throw Error('RNNoise HTTP ' + response.status);
+      const wasmBinary = await response.arrayBuffer();
+      if (source !== this._micSource) return;
+      node = new AudioWorkletNode(ctx, '@sapphi-red/web-noise-suppressor/rnnoise', {
+        channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1],
+        processorOptions: { maxChannels: 1, wasmBinary }
+      });
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('RNNoise timeout')), 4000);
+        node.port.onmessage = ({data}) => {
+          clearTimeout(timer);
+          if (data === 'ready') resolve();
+          else reject(Error('RNNoise initialization'));
+        };
+      });
+      if (source !== this._micSource) return node.port.postMessage('destroy');
+      this._filter = node;
+      node.onprocessorerror = () => {
+        if (this._filter === node) direct('Filtre durdu. Standart ses etkin.');
+      };
+      // Align the original signal with the 512-sample worklet queue
+      // and one 480-sample RNNoise analysis frame before mixing.
+      this._dryDelay = ctx.createDelay(0.1);
+      this._dryDelay.delayTime.value = 992 / ctx.sampleRate;
+      this._dry = ctx.createGain();
+      this._wet = ctx.createGain();
+      this._dry.gain.value = 1 - level / 100;
+      this._wet.gain.value = level / 100;
+      node.connect(this._wet).connect(this.micGainNode);
+      source.disconnect();
+      source.connect(node);
+      source.connect(this._dryDelay).connect(this._dry).connect(this.micGainNode);
+      this._savedConstraints = track.getConstraints();
+      track.applyConstraints({ ...this._savedConstraints, noiseSuppression: false,
+        autoGainControl: false }).catch(console.warn);
+      this.onFilterStatus?.('RNNoise etkin', false);
+    } catch (err) {
+      console.warn('RNNoise', err);
+      node?.port.postMessage('destroy');
+      direct('Filtre açılamadı. Standart ses etkin.');
+    }
+  }
+
   // Sesli kanala katıl
-  async joinVoice(channelId) {
+  async joinVoice(channelId, denoise = 85) {
     try {
       this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       const ctx = this._ensureAudioContext();
@@ -70,6 +156,7 @@ class WebRTCManager {
       source.connect(this.micGainNode).connect(dest);
       this._micSource = source;
       this.localStream = dest.stream;
+      this.setDenoise(denoise);
 
       this._setupSpeakingAnalyser('me', this.micGainNode);
       this._startSpeakingLoop();
@@ -110,6 +197,8 @@ class WebRTCManager {
     Object.keys(this._speakingAnalysers).forEach(id => this._removeSpeakingAnalyser(id));
 
     // Mikrofonu durdur
+    this._dropFilter();
+    this._savedConstraints = null;
     if (this._micSource) { try { this._micSource.disconnect(); } catch (e) {} this._micSource = null; }
     if (this.micGainNode) { try { this.micGainNode.disconnect(); } catch (e) {} this.micGainNode = null; }
     if (this.rawMicStream) {
